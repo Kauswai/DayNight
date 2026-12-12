@@ -7,6 +7,7 @@
 {/if}
 <section
     class="dn"
+    class:dn--expanded={expanded}
     class:dn--float={ui.floating}
     bind:this={panel}
     style={ui.floating ? `left:${ui.x}px;top:${ui.y}px` : ''}
@@ -19,6 +20,15 @@
         on:pointercancel={dragEnd}
         title={ui.floating ? 'Drag to move' : ''}
     >
+        <button
+            class="dn__pin"
+            aria-label={expanded ? 'Collapse Day-Night menu' : 'Expand Day-Night menu'}
+            aria-expanded={expanded}
+            aria-controls="dn-settings"
+            on:click={() => (expanded = !expanded)}
+        >
+            {expanded ? '▾' : '▸'}
+        </button>
         <span class="dn__title">🌗 Day-Night</span>
         <span class="dn__time size-xs" title="Time used for the terminator (UTC)">
             {followTimeline ? '' : 'LIVE · '}{fmtTime(currentTs)}
@@ -32,7 +42,7 @@
         </button>
     </div>
 
-    <div class="dn__body" on:wheel|stopPropagation>
+    <div id="dn-settings" hidden={!expanded} class="dn__body" on:wheel|stopPropagation>
     {#if error}
         <div class="dn__error size-s">{error}</div>
     {/if}
@@ -86,10 +96,10 @@
             <input type="checkbox" bind:checked={opts.shading} /> Shade twilight &amp; night
         </label>
         {#if opts.shading}
-            <div class="dn__slider">
+            <label class="dn__slider">
                 <span class="size-xs">Dark</span>
                 <input type="range" min="0.03" max="0.35" step="0.01" bind:value={opts.shadeOpacity} />
-            </div>
+            </label>
         {/if}
         <label class="dn__check">
             <input type="checkbox" bind:checked={opts.goldenTint} /> Tint golden hour (&lt; 6°)
@@ -98,15 +108,15 @@
             <input type="checkbox" bind:checked={opts.lowTint} /> Tint low sun (6–18°)
         </label>
         {#if opts.goldenTint || opts.lowTint}
-            <div class="dn__slider">
+            <label class="dn__slider">
                 <span class="size-xs">Tint</span>
                 <input type="range" min="0.03" max="0.4" step="0.01" bind:value={opts.tintOpacity} />
-            </div>
+            </label>
         {/if}
-        <div class="dn__slider">
+        <label class="dn__slider">
             <span class="size-xs">Lines</span>
             <input type="range" min="0.2" max="1" step="0.05" bind:value={opts.lineOpacity} />
-        </div>
+        </label>
     </details>
 
     <details class="dn__group" bind:open={ui.moreOpen}>
@@ -134,7 +144,7 @@
 <script lang="ts">
     import { map } from '@windy/map';
     import store from '@windy/store';
-    import { onDestroy, onMount } from 'svelte';
+    import { onDestroy, onMount, tick } from 'svelte';
 
     import { DayNightOverlay } from './overlay';
     import { sunAltitude, sunPosition } from './solar';
@@ -204,7 +214,8 @@
 
     /** Which collapsible sections are open (remembered) */
     const UI_KEY = 'windy-plugin-day-night-ui';
-    let ui = { shadeOpen: false, moreOpen: false, floating: false, x: 12, y: 80 };
+    let expanded = false;
+    let ui = { shadeOpen: true, moreOpen: false, floating: false, x: 12, y: 80 };
     try {
         ui = { ...ui, ...JSON.parse(localStorage.getItem(UI_KEY) || '{}') };
     } catch {
@@ -225,19 +236,28 @@
         if (!panel) return;
         const w = panel.offsetWidth || 280;
         const h = panel.offsetHeight || 60;
-        ui.x = Math.round(Math.min(Math.max(ui.x, 0), Math.max(0, innerWidth - w)));
-        // keep at least the header on screen
-        ui.y = Math.round(Math.min(Math.max(ui.y, 0), Math.max(0, innerHeight - Math.min(h, 40))));
+        const x = Math.round(Math.min(Math.max(ui.x, 0), Math.max(0, innerWidth - w)));
+        const y = Math.round(Math.min(Math.max(ui.y, 0), Math.max(0, innerHeight - h)));
+        if (x !== ui.x || y !== ui.y) ui = { ...ui, x, y };
     };
 
-    $: if (panel && home) placePanel(ui.floating);
+    $: if (panel && home) placePanel(ui.floating, expanded);
 
-    function placePanel(floating: boolean) {
-        if (floating) {
-            if (panel.parentNode !== document.body) document.body.appendChild(panel);
+    function placePanel(floating: boolean, open: boolean) {
+        // Escape the embedded menu's clipping and stacking context.
+        const parent = floating || open ? document.body : home;
+        if (panel.parentNode !== parent) parent.appendChild(panel);
+        tick().then(positionPanel);
+    }
+
+    function positionPanel() {
+        if (!panel) return;
+        if (ui.floating) {
             clampPos();
-        } else if (panel.parentNode !== home) {
-            home.appendChild(panel);
+        } else if (expanded) {
+            const anchor = home.getBoundingClientRect();
+            panel.style.setProperty('left', Math.max(0, Math.min(anchor.left, innerWidth - panel.offsetWidth - 4)) + 'px');
+            panel.style.setProperty('top', Math.max(0, Math.min(anchor.top, innerHeight - panel.offsetHeight - 4)) + 'px');
         }
     }
 
@@ -268,7 +288,7 @@
         if (!drag || e.pointerId !== drag.id) return;
         drag = null;
     }
-    const onResize = () => ui.floating && clampPos();
+
 
     $: centerAlt = sun && center ? sunAltitude(sun, center.lat, center.lng) : 0;
 
@@ -332,6 +352,16 @@
     };
 
     onMount(() => {
+        const observer = new ResizeObserver(positionPanel);
+        observer.observe(panel);
+        addEventListener('resize', positionPanel);
+        return () => {
+            observer.disconnect();
+            removeEventListener('resize', positionPanel);
+        };
+    });
+
+    onMount(() => {
         try {
             overlay = new DayNightOverlay(opts);
         } catch (e) {
@@ -349,11 +379,9 @@
         statusTimer = setInterval(() => {
             waitingForGlobe = !!overlay?.waitingForGlobe;
         }, 700);
-        addEventListener('resize', onResize);
     });
 
     onDestroy(() => {
-        removeEventListener('resize', onResize);
         // a floating panel lives in <body>: take it back so Svelte removes it with the plugin
         if (panel && home && panel.parentNode !== home) home.appendChild(panel);
         if (tsListener !== null) store.off(tsListener);
@@ -366,21 +394,31 @@
 </script>
 
 <style lang="less">
+    .dn-home {
+        min-height: 30px;
+    }
     .dn {
+        box-sizing: border-box;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
         padding: 2px 0;
-        width: 270px;
+        width: 320px;
         max-width: 100%;
         &__head {
             display: flex;
-            align-items: baseline;
+            align-items: center;
+            flex: none;
+            flex-wrap: wrap;
             justify-content: space-between;
-            gap: 8px;
+            gap: 5px;
             padding: 0 2px 5px;
             border-bottom: 1px solid rgba(255, 255, 255, 0.12);
         }
-        /* only the body scrolls, so the panel never grows over Windy's own controls */
+
         &__body {
-            max-height: min(42vh, 330px);
+            min-height: 0;
+            overflow-x: hidden;
             overflow-y: auto;
             overscroll-behavior: contain;
             padding: 5px 6px 2px 2px;
@@ -394,28 +432,31 @@
                 border-radius: 3px;
             }
         }
+        &--expanded,
         &--float {
             position: fixed;
-            z-index: 900;
+            z-index: 2147483647;
+            max-height: calc(100dvh - 8px);
+            max-width: calc(100vw - 8px);
             padding: 8px 10px;
             color: #fff;
             font-size: 12px;
-            background: rgba(38, 38, 42, 0.92);
+            background: #353539;
             border-radius: 10px;
             box-shadow: 0 4px 18px rgba(0, 0, 0, 0.45);
-            backdrop-filter: blur(4px);
+        }
+        &--float {
             .dn__head {
                 cursor: move;
                 touch-action: none;
                 user-select: none;
             }
-            .dn__body {
-                max-height: min(60vh, 460px);
-            }
+
         }
         &__pin {
             flex: none;
-            margin-left: 2px;
+            min-width: 24px;
+            min-height: 24px;
             padding: 0 4px;
             border: 1px solid rgba(255, 255, 255, 0.3);
             border-radius: 4px;
@@ -532,13 +573,16 @@
         &__slider {
             display: flex;
             align-items: center;
-            gap: 8px;
+            gap: 5px;
             span {
                 width: 34px;
                 opacity: 0.75;
             }
             input {
                 flex: 1;
+                min-width: 0;
+                width: 0;
+                margin: 0;
             }
         }
         &__info {
